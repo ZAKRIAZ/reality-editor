@@ -466,7 +466,10 @@ class RealityEngine {
         const a = Math.atan2(two.pinchPos.y - h.pinchPos.y, two.pinchPos.x - h.pinchPos.x);
         const mid = { x: (h.pinchPos.x + two.pinchPos.x) / 2, y: (h.pinchPos.y + two.pinchPos.y) / 2 };
         this.sel.scale = clamp(g.scale0 * d / g.d0, 0.25, 3.5);
-        this.sel.rot = g.rot0 + (a - g.a0);
+        // shortest-path delta — raw (a - a0) snaps at the atan2 ±π boundary
+        // (ported from ouardaq's fix to the prototype, js/gestures.js)
+        const dAng = a - g.a0;
+        this.sel.rot = g.rot0 + Math.atan2(Math.sin(dAng), Math.cos(dAng));
         this.sel.center = { x: g.c0.x + (mid.x - g.mid0.x), y: g.c0.y + (mid.y - g.mid0.y) };
         break;
       }
@@ -1547,25 +1550,27 @@ window.createRealityVoice = function (opts) {
   const rec = new SR();
   rec.continuous = true; rec.interimResults = true; rec.lang = 'en-US';
   let on = false;
+  // whole-word matching throughout — bare substrings misfire ("hello" contains
+  // "hell" → LAVA). Ported from ouardaq's word-boundary fix to the prototype.
   const RULES = [
-    [/anime|cartoon|toon|ghibli/, 'anime'],
-    [/manga|comic|ink|screen ?tone/, 'manga'],
-    [/sketch|pencil|drawing|draw/, 'sketch'],
-    [/vhs|crt|old tv|tape|analog|1989|eighties|80s/, 'vhs'],
-    [/black ?hole|cosmic|galaxy|outer ?space|space/, 'cosmic'],
-    [/under ?water|ocean|sea|aqua|water/, 'underwater'],
-    [/neon|cyber|punk|city/, 'cyberpunk'],
-    [/lava|magma|fire|hell|burn/, 'lava'],
-    [/pixel|8 ?bit|retro|game/, 'pixel'],
-    [/void|darkness|dark/, 'void'],
-    [/thermal|heat|infra ?red|temperature/, 'thermal'],
-    [/particle|point ?cloud|hologram|holo/, 'holo'],
-    [/circle|round/, '@shape:circle'],
-    [/panel|rectangle|square|frame/, '@shape:panel'],
-    [/freeze|frozen|stop time|pause/, 'freeze'],
-    [/gravity|float|levitat|fly/, 'antigravity'],
-    [/twist|swirl|warp|bend|vortex/, 'twist'],
-    [/normal|scan|select|original/, 'hologram'],
+    [/\b(anime|cartoon|toon|ghibli)\b/, 'anime'],
+    [/\b(manga|comic|ink|screen ?tone)\b/, 'manga'],
+    [/\b(sketch|pencil|drawing|draw)\b/, 'sketch'],
+    [/\b(vhs|crt|old tv|tape|analog|1989|eighties|80s)\b/, 'vhs'],
+    [/\b(black ?hole|cosmic|galaxy|outer ?space|space)\b/, 'cosmic'],
+    [/\b(under ?water|ocean|sea|aqua|water)\b/, 'underwater'],
+    [/\b(neon|cyber|cyberpunk|city)\b/, 'cyberpunk'],
+    [/\b(lava|magma|fire|hell|burning|burn)\b/, 'lava'],
+    [/\b(pixel|8 ?bit|retro|game)\b/, 'pixel'],
+    [/\b(void|darkness|dark)\b/, 'void'],
+    [/\b(thermal|heat|infra ?red|temperature)\b/, 'thermal'],
+    [/\b(particle|point ?cloud|hologram|holo)\b/, 'holo'],
+    [/\b(circle|round)\b/, '@shape:circle'],
+    [/\b(panel|rectangle|square|frame)\b/, '@shape:panel'],
+    [/\b(freeze|frozen|stop time|pause)\b/, 'freeze'],
+    [/\b(gravity|float|levitate|levitation|fly)\b/, 'antigravity'],
+    [/\b(twist|swirl|warp|bend|vortex)\b/, 'twist'],
+    [/\b(normal|scan|select|original)\b/, 'hologram'],
   ];
   rec.onresult = (e) => {
     let interim = '', fin = '';
@@ -1577,17 +1582,28 @@ window.createRealityVoice = function (opts) {
     if (fin) {
       const low = fin.toLowerCase();
       opts.onTranscript(fin.trim(), true);
-      if (/clear|erase|remove|delete|undo|reset/.test(low)) { opts.onClear(); return; }
+      if (/\b(clear|erase|remove|delete|undo|reset)\b/.test(low)) { opts.onClear(); return; }
       for (const [re, id] of RULES) if (re.test(low)) {
         if (id.indexOf('@shape:') === 0) { opts.onShape && opts.onShape(id.slice(7)); return; }
         opts.onPower(id); return;
       }
     }
   };
-  rec.onend = () => { if (on) { try { rec.start(); } catch (e) {} } };
+  // restart deferred + failure-capped: synchronous start() inside onend throws on
+  // Safari, and unrecoverable errors used to loop forever while the HUD showed
+  // VOICE ON (ported from ouardaq's restart-loop fix to the prototype)
+  let failN = 0;
+  rec.onend = () => {
+    if (!on) return;
+    setTimeout(() => {
+      if (!on) return;
+      try { rec.start(); failN = 0; }
+      catch (e) { if (++failN >= 3) { on = false; opts.onState(false, 'restart-failed'); } }
+    }, 250);
+  };
   rec.onerror = (e) => {
     console.info('[reality] voice error:', e.error);
-    if (e.error === 'not-allowed' || e.error === 'service-not-allowed' || e.error === 'audio-capture') { on = false; opts.onState(false, e.error); }
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed' || e.error === 'audio-capture' || e.error === 'network') { on = false; opts.onState(false, e.error); }
   };
   return {
     toggle() {
