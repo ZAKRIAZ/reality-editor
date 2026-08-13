@@ -52,8 +52,8 @@
 
   <div style="position: absolute; left: 20px; bottom: 22px; pointer-events: none; background: rgba(9,9,11,.72); border: 1px solid rgba(212,212,216,.2); border-radius: 6px; padding: 7px 12px; font-size: 10px; letter-spacing: .16em; color: #d4d4d8;">{{ stateLabel }}</div>
 
-  <div style="position: absolute; bottom: 22px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 7px;">
-    <div style="display: flex; gap: 8px;">
+  <div style="position: absolute; bottom: 22px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 7px; max-width: 96vw;">
+    <div style="display: flex; gap: 8px; flex-wrap: wrap; justify-content: center;">
       <sc-for list="{{ chips }}" as="chip" hint-placeholder-count="4">
         <div onClick="{{ chip.select }}" style="position: relative; cursor: pointer; background: rgba(9,9,11,.72); border: 1px solid rgba(140,170,200,.2); border-radius: 6px; padding: 6px 11px; font-size: 9px; font-weight: 600; letter-spacing: .14em; color: #d4d4d8; user-select: none; display: flex; align-items: center; gap: 7px;">
           <sc-if value="{{ chip.active }}" hint-placeholder-val="{{ false }}">
@@ -119,6 +119,10 @@ const POWERS = [
   { id: 'void', label: 'VOID', color: '#9ca3af' },
   { id: 'thermal', label: 'THERMAL', color: '#e4e4e7' },
   { id: 'holo', label: 'HOLOGRAM', color: '#d4d4d8' },
+  { id: 'anime', label: 'ANIME', color: '#f4a6b8' },
+  { id: 'manga', label: 'MANGA', color: '#f4f4f5' },
+  { id: 'sketch', label: 'SKETCH', color: '#d4d4d8' },
+  { id: 'vhs', label: 'VHS', color: '#c0c3c9' },
 ];
 
 class Component extends DCLogic {

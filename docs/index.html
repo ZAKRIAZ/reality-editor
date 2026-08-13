@@ -328,6 +328,26 @@ const lerp = (a, b, t) => a + (b - a) * t;
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 const TAU = Math.PI * 2;
 
+// One Euro filter (Casiez et al.) — speed-adaptive low-pass: smooths hard when the hand
+// is still, follows ~1:1 when it moves. beta is the anti-lag knob plain EMA doesn't have.
+class OneEuro {
+  constructor(minCutoff, beta) { this.mc = minCutoff; this.beta = beta; this.p = null; }
+  static a(cutoff, dt) { const r = TAU * cutoff * dt; return r / (r + 1); }
+  next(v, tMs) {
+    if (!this.p) { this.p = { v, t: tMs, dv: 0 }; return v; }
+    const dt = clamp((tMs - this.p.t) / 1000, 1e-3, 0.2);
+    const dv = (v - this.p.v) / dt;
+    const edv = lerp(this.p.dv, dv, OneEuro.a(1.0, dt));
+    const out = lerp(this.p.v, v, OneEuro.a(this.mc + this.beta * Math.abs(edv), dt));
+    this.p = { v: out, t: tMs, dv: edv };
+    return out;
+  }
+}
+class OneEuro2 {
+  constructor(minCutoff, beta) { this.fx = new OneEuro(minCutoff, beta); this.fy = new OneEuro(minCutoff, beta); }
+  next(p, tMs) { return { x: this.fx.next(p.x, tMs), y: this.fy.next(p.y, tMs) }; }
+}
+
 const POWERS = [
   { id: 'hologram', label: 'SELECT', color: '#e4e4e7', desc: 'Holographic selection' },
   { id: 'antigravity', label: 'GRAVITY OFF', color: '#d4d4d8', desc: 'Matter levitates' },
@@ -340,6 +360,10 @@ const POWERS = [
   { id: 'pixel', label: 'PIXEL', color: '#f4f4f5', desc: 'Voxelized reality' },
   { id: 'void', label: 'VOID', color: '#9ca3af', desc: 'Only energy remains' },
   { id: 'thermal', label: 'THERMAL', color: '#e4e4e7', desc: 'Heat vision' },
+  { id: 'anime', label: 'ANIME', color: '#f4a6b8', desc: 'The world as anime' },
+  { id: 'manga', label: 'MANGA', color: '#f4f4f5', desc: 'Ink & screentone' },
+  { id: 'sketch', label: 'SKETCH', color: '#d4d4d8', desc: 'Pencil on paper' },
+  { id: 'vhs', label: 'VHS', color: '#c0c3c9', desc: 'Rewound to 1989' },
   { id: 'holo', label: 'HOLOGRAM', color: '#d4d4d8', desc: 'Particle point-cloud' },
 ];
 
@@ -386,6 +410,16 @@ class RealityEngine {
     await this.initCamera();
     if (this.cameraOK) await this.initHands(); else this.setMode('nocam');
     this.watchPermission();
+    // detect once per NEW camera frame instead of every rAF: at 30fps camera on a
+    // 60-120Hz display, rAF-driven detection re-processes the same frame 2-4x
+    if (this.video.requestVideoFrameCallback) {
+      this._rvfc = true; this._newFrame = true;
+      const arm = () => this.video.requestVideoFrameCallback(() => {
+        this._newFrame = true;
+        if (!this._destroyed) arm();
+      });
+      arm();
+    }
     this._last = performance.now();
     const loop = (now) => {
       if (this._destroyed) return;
@@ -494,7 +528,9 @@ class RealityEngine {
       this.lm = await mod.HandLandmarker.createFromOptions(files, {
         baseOptions: { modelAssetPath: MP_MODEL, delegate: 'GPU' },
         runningMode: 'VIDEO', numHands: 2,
-        minHandDetectionConfidence: 0.4, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5,
+        // presence/tracking at 0.3 keeps the cheap ROI-tracking path alive during fast
+        // pinch-drags — at 0.5 they re-trigger the whole-frame palm detector (lag spikes)
+        minHandDetectionConfidence: 0.4, minHandPresenceConfidence: 0.3, minTrackingConfidence: 0.3,
       });
       console.info('[reality] hand tracking ready in', Math.round(performance.now() - t0), 'ms');
       this.setMode('hands');
@@ -581,7 +617,9 @@ class RealityEngine {
   // ---------- hand pose extraction ----------
   readHands(now) {
     if (this.mode !== 'hands' || !this.lm || this.video.readyState < 2) { this.hands = []; return; }
-    if ((this._detN++ % this._detEvery) !== 0) return;   // reuse last pose on skipped frames
+    if (this._rvfc && !this._newFrame) return;           // same camera frame as last time — reuse pose
+    this._newFrame = false;
+    if ((this._detN++ % this._detEvery) !== 0) return;   // governor may skip further under load
     let res;
     const t0 = performance.now();
     try { res = this.lm.detectForVideo(this.video, now); } catch (e) { this.hands = []; return; }
@@ -597,17 +635,18 @@ class RealityEngine {
       const prev = this.hands.find(h => dist(h.wrist, wrist) < 0.18);
       const wasPinch = prev ? prev.pinch : false;
       const pinch = wasPinch ? pinchD < 0.55 : pinchD < 0.38;
-      const sm = (a, key) => {
-        if (!prev) return a;
-        const d = dist(prev[key], a);
-        const al = clamp(.35 + d * 26, .35, .95);   // fast moves follow 1:1, slow moves damp jitter
-        return { x: lerp(prev[key].x, a.x, al), y: lerp(prev[key].y, a.y, al) };
+      // per-hand One Euro filters, carried across frames via the wrist-matched prev hand
+      const flt = (prev && prev.flt) || {
+        tip: new OneEuro2(1.1, 4.0),
+        pinchPos: new OneEuro2(1.1, 4.0),
+        palmCenter: new OneEuro2(0.9, 2.5),
       };
+      const sm = (a, key) => flt[key].next(a, now);
       const extCount = (iExt ? 1 : 0) + (mExt ? 1 : 0) + (rExt ? 1 : 0) + (pExt ? 1 : 0);
       const fist = !iExt && !mExt && !rExt && !pExt && !pinch;
       const spread = clamp((dist(lm[4], lm[20]) / scale - 1.0) / 1.8, 0, 1);   // thumb-to-pinky span
       out.push({
-        lm, wrist, scale, pinch, spread, fist,
+        lm, wrist, scale, pinch, spread, fist, flt,
         open: extCount >= 3 && !pinch && !fist,
         palm: iExt && mExt && rExt && pExt && !pinch,
         tips: [lm[4], lm[8], lm[12], lm[16], lm[20]],
@@ -705,21 +744,35 @@ class RealityEngine {
           };
           break;
         }
-        if (this.sel && h.pinch && this.hitSel(h.pinchPos)) {
-          this.state = 'MOVING';
-          this.grab = { off: { x: this.sel.center.x - h.pinchPos.x, y: this.sel.center.y - h.pinchPos.y } };
+        if (this.sel && h.pinch && (this.hitSel(h.pinchPos) || this.nearSel(h.pinchPos))) {
+          this.state = 'MOVING'; this._pinchLoss = 0;
+          this.grab = { off: { x: this.sel.center.x - h.pinchPos.x, y: this.sel.center.y - h.pinchPos.y }, wrist: { ...h.wrist } };
           break;
         }
         break;
       }
       case 'MOVING': {
-        if (!h.pinch) { this.state = 'SELECTED'; break; }
-        this.sel.center.x = h.pinchPos.x + this.grab.off.x;
-        this.sel.center.y = h.pinchPos.y + this.grab.off.y;
+        // stay bound to the hand that grabbed (MediaPipe hand order is not stable),
+        // and tolerate brief pinch flickers instead of dropping the zone
+        const gh = this.grabHand(hands) || h;
+        if (!gh.pinch) {
+          this._pinchLoss = (this._pinchLoss || 0) + dt;
+          if (this._pinchLoss > 0.15) { this.state = 'SELECTED'; this._pinchLoss = 0; }
+          break;   // hold position during the grace window — no jump
+        }
+        this._pinchLoss = 0;
+        this.grab.wrist = { ...gh.wrist };
+        this.sel.center.x = gh.pinchPos.x + this.grab.off.x;
+        this.sel.center.y = gh.pinchPos.y + this.grab.off.y;
         break;
       }
       case 'TRANSFORM': {
-        if (!two || !h.pinch || !two.pinch) { this.state = 'SELECTED'; this.twoGrab = null; break; }
+        if (!two || !h.pinch || !two.pinch) {
+          this._pinchLoss = (this._pinchLoss || 0) + dt;
+          if (this._pinchLoss > 0.15) { this.state = 'SELECTED'; this.twoGrab = null; this._pinchLoss = 0; }
+          break;   // hold pose through single-frame tracking flickers
+        }
+        this._pinchLoss = 0;
         const g = this.twoGrab;
         const d = dist(h.pinchPos, two.pinchPos);
         const a = Math.atan2(two.pinchPos.y - h.pinchPos.y, two.pinchPos.x - h.pinchPos.x);
@@ -826,6 +879,25 @@ class RealityEngine {
     this.sel = { pts, center: { x: f.cx, y: f.cy }, scale: 1, rot: 0, kind: 'ellipse' };
   }
 
+  // magnetic grab: accept pinches that just miss the zone edge (strict point-in-path
+  // makes small zones feel broken — a near-miss pinch silently did nothing)
+  nearSel(n) {
+    const f = this._frame, s = this.sel;
+    if (!f || !s || f.RX == null) return false;
+    const A = Math.max(0.2, this._m.dw / Math.max(1, this._m.dh));
+    const dx = (n.x - s.center.x) * A, dy = n.y - s.center.y;
+    const rx = Math.max(0.02, f.RX * s.scale) * 1.3, ry = Math.max(0.02, f.RY * s.scale) * 1.3;
+    return (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry) <= 1.0;
+  }
+
+  // the hand nearest to where the grab started — hands[0] can swap identity mid-drag
+  grabHand(hands) {
+    if (!this.grab || !this.grab.wrist || !hands.length) return null;
+    let best = null, bd = 0.3;
+    for (const hh of hands) { const d = dist(hh.wrist, this.grab.wrist); if (d < bd) { bd = d; best = hh; } }
+    return best;
+  }
+
   hitSel(n) {
     const g = this._selGeom; if (!g) return false;
     const p = this.nToPx(n);
@@ -888,9 +960,14 @@ class RealityEngine {
     else if (this.perfMode === 'speed') { q = .6; de = 2; }
     else {
       const heavyAI = (this.trackMs || 0) > 14;
-      if (f < 34) { q = .6; de = 2; }                                  // last resort
-      else if (f < 52) { q = Math.max(.6, q - .2); de = heavyAI ? 2 : 1; }  // shed pixels; halve AI cadence only when AI is the cost
-      else if (f > 55) { q = Math.min(1, q + .2); de = 1; }
+      if (f < 34) { q = .6; de = 2; this._goodT = 0; }                 // last resort
+      else if (f < 52) { q = Math.max(.6, q - .2); de = heavyAI ? 2 : 1; this._goodT = 0; }  // shed pixels; halve AI cadence only when AI is the cost
+      else if (f > 55) {
+        // step back up only after 3 steady seconds — instant step-up ping-pongs the
+        // canvas reallocation right back into the sub-52fps zone
+        this._goodT = (this._goodT || 0) + 1;
+        if (this._goodT >= 3) { q = Math.min(1, q + .2); de = 1; }
+      }
     }
     this._detEvery = de;
     const tierChanged = (q < .8) !== (this.qual < .8);
@@ -922,7 +999,7 @@ class RealityEngine {
       const id = this.power.id;
       // GPU pass: per-power treatment of the real pixels, feathered ellipse mask + rim light in-shader
       if (this.gl) {
-        const midx = { hologram: 0, antigravity: 1, freeze: 2, twist: 3, cosmic: 4, underwater: 5, cyberpunk: 6, lava: 7, pixel: 8, void: 9, thermal: 10, holo: 11 }[id];
+        const midx = { hologram: 0, antigravity: 1, freeze: 2, twist: 3, cosmic: 4, underwater: 5, cyberpunk: 6, lava: 7, pixel: 8, void: 9, thermal: 10, holo: 11, anime: 12, manga: 13, sketch: 14, vhs: 15 }[id];
         const wc = this.warpDraw(midx == null ? 0 : midx);
         if (wc) {
           if (this.sel.kind === 'quad') { fx.save(); fx.clip(g.path); fx.drawImage(wc, this._m.ox, this._m.oy, this._m.dw, this._m.dh); fx.restore(); }
@@ -970,9 +1047,12 @@ class RealityEngine {
     const RXe = Math.max(0.02, f.RX * sl.scale), RYe = Math.max(0.02, f.RY * sl.scale);
     this._lensRsPx = 0.3 * Math.min(RXe, RYe) * this._m.dh;
     try {
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, G.tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.src);
+      // freeze (mode 2) reads only the frozen texture F — skip the live-feed upload
+      if (mode !== 2) {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, G.tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.src);
+      }
     } catch (e) { return null; }
     gl.viewport(0, 0, G.cv.width, G.cv.height);
     gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
@@ -1780,6 +1860,10 @@ window.createRealityVoice = function (opts) {
   rec.continuous = true; rec.interimResults = true; rec.lang = 'en-US';
   let on = false;
   const RULES = [
+    [/anime|cartoon|toon|ghibli/, 'anime'],
+    [/manga|comic|ink|screen ?tone/, 'manga'],
+    [/sketch|pencil|drawing|draw/, 'sketch'],
+    [/vhs|crt|old tv|tape|analog|1989|eighties|80s/, 'vhs'],
     [/black ?hole|cosmic|galaxy|outer ?space|space/, 'cosmic'],
     [/under ?water|ocean|sea|aqua|water/, 'underwater'],
     [/neon|cyber|punk|city/, 'cyberpunk'],
@@ -1842,8 +1926,9 @@ function makeWarpGL(w, h) {
       "uniform sampler2D T;",
       "uniform sampler2D F;",
       "uniform float uTime; uniform float uMode; uniform float uIntensity; uniform float uPowerT; uniform float uAspect; uniform float uTheta;",
-      "uniform vec2 uCenter; uniform vec2 uRXY;",
+      "uniform vec2 uCenter; uniform vec2 uRXY; uniform vec2 uTexel;",
       "float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }",
+      "float lumT(vec2 uv){ vec3 c9 = texture2D(T, uv).rgb; return dot(c9, vec3(0.299, 0.587, 0.114)); }",
       "float vnoise(vec2 p){ vec2 i = floor(p); vec2 f = fract(p); vec2 u = f*f*(3.0-2.0*f);",
       "  return mix(mix(hash(i), hash(i+vec2(1.0,0.0)), u.x), mix(hash(i+vec2(0.0,1.0)), hash(i+vec2(1.0,1.0)), u.x), u.y); }",
       "float fbm(vec2 p){ float s = 0.0; float a = 0.5; for (int i = 0; i < 4; i++){ s += a * vnoise(p); p = p * 2.03 + 11.3; a *= 0.5; } return s; }",
@@ -1996,7 +2081,7 @@ function makeWarpGL(w, h) {
       "    th = mix(th, vec3(1.0, 1.0, 1.0), smoothstep(0.82, 1.0, lt));",
       "    col = th * (0.94 + 0.06 * sin(v.y * 500.0));",
       "    rimC = vec3(1.0, 0.55, 0.1);",
-      "  } else {",
+      "  } else if (uMode < 11.5) {",
       "    float N = 90.0;",
       "    vec2 qc = (floor(q * N) + 0.5) / N;",
       "    vec3 c0h = texture2D(T, fromQ(qc, cs, sn)).rgb;",
@@ -2009,6 +2094,63 @@ function makeWarpGL(w, h) {
       "    col += vec3(0.7, 0.9, 1.0) * spark * 0.7;",
       "    col += vec3(0.1, 0.3, 0.6) * exp(-abs(fract(v.y * 2.0 - uTime * 0.13) - 0.5) * 22.0) * 0.5;",
       "    rimC = vec3(0.4, 0.75, 1.0);",
+      "  } else if (uMode < 12.5) {",
+      "    // ANIME — luminance cel bands + saturation boost + Sobel ink lines",
+      "    vec3 ca = texture2D(T, v).rgb;",
+      "    float e00 = lumT(v + uTexel * vec2(-1.0, -1.0)); float e01 = lumT(v + uTexel * vec2(-1.0, 0.0)); float e02 = lumT(v + uTexel * vec2(-1.0, 1.0));",
+      "    float e10 = lumT(v + uTexel * vec2(0.0, -1.0)); float e12 = lumT(v + uTexel * vec2(0.0, 1.0));",
+      "    float e20 = lumT(v + uTexel * vec2(1.0, -1.0)); float e21 = lumT(v + uTexel * vec2(1.0, 0.0)); float e22 = lumT(v + uTexel * vec2(1.0, 1.0));",
+      "    float mag = length(vec2(e00 + 2.0 * e01 + e02 - e20 - 2.0 * e21 - e22, e00 + 2.0 * e10 + e20 - e02 - 2.0 * e12 - e22));",
+      "    float la = dot(ca, vec3(0.299, 0.587, 0.114));",
+      "    float lq = floor(la * 6.0 + 0.5) / 6.0;",
+      "    vec3 base = ca * (mix(la, lq, 0.8) / max(la, 0.004));",
+      "    float g2 = dot(base, vec3(0.299, 0.587, 0.114));",
+      "    base = clamp(mix(vec3(g2), base, 1.5), 0.0, 1.0);",
+      "    float ink = 1.0 - smoothstep(0.16, 0.34, mag) * 0.85;",
+      "    col = base * ink + vec3(0.02, 0.0, 0.02);",
+      "    rimC = vec3(1.0, 0.6, 0.7);",
+      "  } else if (uMode < 13.5) {",
+      "    // MANGA — 45-degree screentone dots + ink edges, pure black & white",
+      "    float lm5 = (lumT(v) + lumT(v + uTexel * vec2(1.5, 0.0)) + lumT(v - uTexel * vec2(1.5, 0.0)) + lumT(v + uTexel * vec2(0.0, 1.5)) + lumT(v - uTexel * vec2(0.0, 1.5))) / 5.0;",
+      "    vec2 px9 = v / uTexel;",
+      "    vec2 gp = fract(mat2(0.7071, -0.7071, 0.7071, 0.7071) * px9 / 8.0) - 0.5;",
+      "    float dr = 0.62 * clamp((0.74 - lm5) / 0.42, 0.0, 1.0);",
+      "    float dots = 1.0 - smoothstep(dr - 0.1, dr + 0.06, length(gp));",
+      "    float tone = mix(0.96, 0.10, dots);",
+      "    tone = mix(0.05, tone, smoothstep(0.20, 0.32, lm5));",
+      "    tone = mix(tone, 0.97, smoothstep(0.72, 0.80, lm5));",
+      "    float gxm = lumT(v + uTexel * vec2(-1.0, 0.0)) - lumT(v + uTexel * vec2(1.0, 0.0));",
+      "    float gym = lumT(v + uTexel * vec2(0.0, -1.0)) - lumT(v + uTexel * vec2(0.0, 1.0));",
+      "    float inkm = 1.0 - smoothstep(0.10, 0.26, length(vec2(gxm, gym))) * 0.95;",
+      "    col = vec3(clamp(tone * inkm, 0.0, 1.0)) * vec3(0.99, 0.98, 0.96);",
+      "    rimC = vec3(0.9);",
+      "  } else if (uMode < 14.5) {",
+      "    // SKETCH — layered cross-hatch strokes on paper, darker luma = more layers",
+      "    float ls = (lumT(v) + lumT(v + uTexel * vec2(1.5, 0.0)) + lumT(v + uTexel * vec2(0.0, 1.5))) / 3.0;",
+      "    vec2 pxs = v / uTexel;",
+      "    float h1 = step(fract((pxs.x + pxs.y) / 9.0), 0.22) * (1.0 - smoothstep(0.62, 0.74, ls));",
+      "    float h2 = step(fract((pxs.x - pxs.y) / 9.0), 0.22) * (1.0 - smoothstep(0.42, 0.54, ls));",
+      "    float h3 = step(fract((pxs.x + pxs.y) / 4.5), 0.24) * (1.0 - smoothstep(0.24, 0.36, ls));",
+      "    float h4 = step(fract((pxs.x - pxs.y) / 4.5), 0.24) * (1.0 - smoothstep(0.10, 0.22, ls));",
+      "    float gxs = lumT(v + uTexel * vec2(-1.0, 0.0)) - lumT(v + uTexel * vec2(1.0, 0.0));",
+      "    float gys = lumT(v + uTexel * vec2(0.0, -1.0)) - lumT(v + uTexel * vec2(0.0, 1.0));",
+      "    float edg = smoothstep(0.12, 0.30, length(vec2(gxs, gys)));",
+      "    float dark = clamp(h1 * 0.42 + h2 * 0.45 + h3 * 0.50 + h4 * 0.55 + edg * 0.65, 0.0, 0.92);",
+      "    vec3 paper = vec3(0.96, 0.95, 0.90) * (0.94 + 0.06 * hash(floor(pxs / 3.0)));",
+      "    col = mix(paper, vec3(0.16, 0.16, 0.19), dark);",
+      "    rimC = vec3(0.45);",
+      "  } else {",
+      "    // VHS — chromatic aberration, scanline jitter, tape noise",
+      "    float band = floor(v.y * 90.0);",
+      "    float jit = (hash(vec2(band, floor(uTime * 12.0))) - 0.5) * 0.006 * (0.6 + 0.4 * sin(uTime * 1.7));",
+      "    vec2 uvv = vec2(v.x + jit, v.y);",
+      "    float cab = 0.0038;",
+      "    col = vec3(texture2D(T, uvv + vec2(cab, 0.0)).r, texture2D(T, uvv).g, texture2D(T, uvv - vec2(cab, 0.0)).b);",
+      "    col *= 0.88 + 0.12 * sin(uvv.y * 1200.0);",
+      "    col += vec3(hash(v * 913.0 + uTime) * 0.14 - 0.07);",
+      "    col = mix(col, vec3(dot(col, vec3(0.299, 0.587, 0.114))), 0.18);",
+      "    col = clamp(col * vec3(1.02, 1.0, 1.06), 0.0, 1.0);",
+      "    rimC = vec3(0.75, 0.75, 0.95);",
       "  }",
       "  float edge = exp(-abs(r - 1.0) / (fe * 1.1));",
       "  col += rimC * edge * (0.32 + 0.1 * sin(uTime * 2.2)) * I;",
@@ -2051,7 +2193,8 @@ function makeWarpGL(w, h) {
     gl.uniform1i(gl.getUniformLocation(prog, 'F'), 1);
     gl.disable(gl.BLEND);
     const u = {};
-    for (const n of ['uTime', 'uMode', 'uIntensity', 'uPowerT', 'uAspect', 'uTheta', 'uCenter', 'uRXY']) u[n] = gl.getUniformLocation(prog, n);
+    for (const n of ['uTime', 'uMode', 'uIntensity', 'uPowerT', 'uAspect', 'uTheta', 'uCenter', 'uRXY', 'uTexel']) u[n] = gl.getUniformLocation(prog, n);
+    gl.uniform2f(u.uTexel, 1 / w, 1 / h);   // src canvas size is fixed — set once
     console.info('[reality] gpu effect pipeline ready');
     return { cv, gl, prog, tex, texF, u, hasFrozen: false };
   } catch (e) {
@@ -3881,8 +4024,8 @@ function makeWarpGL(w, h) {
 
   <div style="position: absolute; left: 20px; bottom: 22px; pointer-events: none; background: rgba(9,9,11,.72); border: 1px solid rgba(212,212,216,.2); border-radius: 6px; padding: 7px 12px; font-size: 10px; letter-spacing: .16em; color: #d4d4d8;">{{ stateLabel }}</div>
 
-  <div style="position: absolute; bottom: 22px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 7px;">
-    <div style="display: flex; gap: 8px;">
+  <div style="position: absolute; bottom: 22px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 7px; max-width: 96vw;">
+    <div style="display: flex; gap: 8px; flex-wrap: wrap; justify-content: center;">
       <sc-for list="{{ chips }}" as="chip" hint-placeholder-count="4">
         <div onClick="{{ chip.select }}" style="position: relative; cursor: pointer; background: rgba(9,9,11,.72); border: 1px solid rgba(140,170,200,.2); border-radius: 6px; padding: 6px 11px; font-size: 9px; font-weight: 600; letter-spacing: .14em; color: #d4d4d8; user-select: none; display: flex; align-items: center; gap: 7px;">
           <sc-if value="{{ chip.active }}" hint-placeholder-val="{{ false }}">
@@ -3948,6 +4091,10 @@ const POWERS = [
   { id: 'void', label: 'VOID', color: '#9ca3af' },
   { id: 'thermal', label: 'THERMAL', color: '#e4e4e7' },
   { id: 'holo', label: 'HOLOGRAM', color: '#d4d4d8' },
+  { id: 'anime', label: 'ANIME', color: '#f4a6b8' },
+  { id: 'manga', label: 'MANGA', color: '#f4f4f5' },
+  { id: 'sketch', label: 'SKETCH', color: '#d4d4d8' },
+  { id: 'vhs', label: 'VHS', color: '#c0c3c9' },
 ];
 
 class Component extends DCLogic {

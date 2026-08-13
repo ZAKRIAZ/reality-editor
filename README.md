@@ -31,7 +31,9 @@ and turn it into a black hole, an ocean, frozen time, molten lava…<br/>
 
 ## ✨ Powers
 
-Twelve reality transforms, applied live inside the zone you frame — **GRAVITY OFF**, **FREEZE TIME**, **SPACE TWIST**, **BLACK HOLE**, **OCEAN**, **NEON CITY**, **LAVA**, **PIXEL**, **VOID**, **THERMAL**, **HOLOGRAM** — switchable by tapping a chip or by voice: *"make this underwater"*, *"freeze time"*, *"black hole"*, *"clear"*.
+Sixteen reality transforms, applied live inside the zone you frame — **GRAVITY OFF**, **FREEZE TIME**, **SPACE TWIST**, **BLACK HOLE**, **OCEAN**, **NEON CITY**, **LAVA**, **PIXEL**, **VOID**, **THERMAL**, **HOLOGRAM**, **ANIME**, **MANGA**, **SKETCH**, **VHS** — switchable by tapping a chip or by voice: *"make this anime"*, *"freeze time"*, *"black hole"*, *"clear"*.
+
+The controls run at camera-native cadence with One-Euro-filtered landmarks — tracking is tuned to stay on MediaPipe's fast ROI path during quick pinch-drags, grabs bind to the hand that grabbed, and brief tracking flickers never drop your zone.
 
 ## 🖐 Gestures
 
